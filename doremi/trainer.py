@@ -2,6 +2,7 @@ import math
 import warnings
 import json
 import re
+import inspect
 from pathlib import Path
 import wandb
 import numpy as np
@@ -209,7 +210,14 @@ class DoReMiTrainer(Trainer):
         else:
             labels = None
 
-        inputs['return_pertoken_losses'] = return_pertoken_losses
+        supports_pertoken = False
+        if return_pertoken_losses:
+            try:
+                supports_pertoken = "return_pertoken_losses" in inspect.signature(model.forward).parameters
+            except (ValueError, TypeError):
+                supports_pertoken = False
+            if supports_pertoken:
+                inputs["return_pertoken_losses"] = True
 
         outputs = model(**inputs)
         # Save past state if it exists
@@ -230,6 +238,73 @@ class DoReMiTrainer(Trainer):
                 )
             # We don't use .loss here since the model may return tuples instead of ModelOutput.
             loss = outputs["loss"] if isinstance(outputs, dict) else outputs[0]
+
+        if return_pertoken_losses:
+            labels_for_pertoken = labels if labels is not None else inputs.get("labels")
+            pertoken_loss = getattr(outputs, "pertoken_loss", None)
+            token_mask = getattr(outputs, "token_mask", None)
+            reference_pertoken_loss = getattr(outputs, "reference_pertoken_loss", None)
+
+            if pertoken_loss is None and labels_for_pertoken is not None:
+                logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
+                labels_for_pertoken = labels_for_pertoken.to(logits.device)
+                ignore_index = -100
+                with torch.autocast("cuda", enabled=False):
+                    shift_logits = logits[:, :-1, :].contiguous().float()
+                    shift_labels = labels_for_pertoken[:, 1:].contiguous()
+                    loss_fct = nn.CrossEntropyLoss(reduction="none", ignore_index=ignore_index)
+                    pertoken_loss = loss_fct(
+                        shift_logits.view(-1, shift_logits.size(-1)),
+                        shift_labels.view(-1),
+                    ).view(shift_labels.size(0), shift_labels.size(1))
+                token_mask = shift_labels.ne(ignore_index)
+
+            if reference_pertoken_loss is None and labels_for_pertoken is not None:
+                reference_model = getattr(unwrap_model(model), "reference_model", None)
+                if reference_model is not None:
+                    reference_inputs = dict(inputs)
+                    if "return_pertoken_losses" in reference_inputs:
+                        try:
+                            supports_reference_pertoken = (
+                                "return_pertoken_losses" in inspect.signature(reference_model.forward).parameters
+                            )
+                        except (ValueError, TypeError):
+                            supports_reference_pertoken = False
+                        if not supports_reference_pertoken:
+                            reference_inputs.pop("return_pertoken_losses", None)
+                    with torch.no_grad():
+                        reference_outputs = reference_model(**reference_inputs)
+                        reference_logits = (
+                            reference_outputs["logits"]
+                            if isinstance(reference_outputs, dict)
+                            else reference_outputs.logits
+                        )
+                        labels_for_pertoken = labels_for_pertoken.to(reference_logits.device)
+                        ignore_index = -100
+                        with torch.autocast("cuda", enabled=False):
+                            shift_logits = reference_logits[:, :-1, :].contiguous().float()
+                            shift_labels = labels_for_pertoken[:, 1:].contiguous()
+                            loss_fct = nn.CrossEntropyLoss(reduction="none", ignore_index=ignore_index)
+                            reference_pertoken_loss = loss_fct(
+                                shift_logits.view(-1, shift_logits.size(-1)),
+                                shift_labels.view(-1),
+                            ).view(shift_labels.size(0), shift_labels.size(1))
+                else:
+                    raise ValueError(
+                        "reference_pertoken_loss is required for reweighting but reference_model is missing. "
+                        "Ensure --reweight_domains is paired with a reference model and that it is attached "
+                        "to the base (unwrapped) model."
+                    )
+
+            outputs["pertoken_loss"] = pertoken_loss
+            outputs["token_mask"] = token_mask
+            outputs["reference_pertoken_loss"] = reference_pertoken_loss
+            try:
+                outputs.pertoken_loss = pertoken_loss
+                outputs.token_mask = token_mask
+                outputs.reference_pertoken_loss = reference_pertoken_loss
+            except AttributeError:
+                pass
 
         if return_outputs:
             return (loss, outputs)
